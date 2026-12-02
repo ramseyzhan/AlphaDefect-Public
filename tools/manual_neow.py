@@ -16,7 +16,7 @@ REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "python"))
 
 from sts2rl.catalog import Catalog  # noqa: E402
-from sts2rl.manual import FakePolicy, choose, neow_offer, self_check  # noqa: E402
+from sts2rl.manual import FakePolicy, choose, load_weights, neow_offer, self_check  # noqa: E402
 
 
 def main() -> None:
@@ -24,6 +24,8 @@ def main() -> None:
     ap.add_argument("--character", help="角色：DEFECT / 故障机器人 等")
     ap.add_argument("--relics", help="三件遗物，逗号分隔，如 ANCHOR,NEOWS_BONES,LEAFY_POULTICE")
     ap.add_argument("--self-check", action="store_true", help="不读游戏，检查组帧和假模型")
+    ap.add_argument("--weights", help="权重路径。不给就用假模型")
+    ap.add_argument("--device", default="cpu", help="真网络所在设备，默认 cpu")
     a = ap.parse_args()
     vocab = Catalog().vocab
     if a.self_check:
@@ -33,9 +35,11 @@ def main() -> None:
     if not a.character or not a.relics:
         ap.error("请给出 --character 和 --relics，或只跑 --self-check")
     relics = [p for p in a.relics.split(",") if p.strip()]
+    model = load_weights(a.weights, a.device) or FakePolicy()
     obs, keys = neow_offer(a.character, relics, vocab)
-    pick = choose(obs, FakePolicy(), vocab)
-    print(f"角色：{a.character.strip()}    模型：假模型（无权重，分数 = 遗物词表编号）")
+    pick = choose(obs, model, vocab, a.device)
+    note = "权重" if a.weights else "假模型（无权重，分数 = 遗物词表编号）"
+    print(f"角色：{a.character.strip()}    模型：{note}")
     print("特权特征：全 0；预生成内容与预知记录：没有")
     missing = [keys[k].removeprefix("RELIC.") for k in range(3) if int(obs.tok_ints[2 + k, 1]) == 0]
     if missing:

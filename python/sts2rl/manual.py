@@ -54,12 +54,14 @@ def _id(vocab: list[str], key: str) -> int | None:
         return None
 
 
-def neow_offer(character: str, relics: list[str], vocab: list[str]) -> tuple[Obs, list[str]]:
+def neow_offer(character: str, relics: list[str], vocab: list[str], *,
+               hp: int = 0, max_hp: int = 0, gold: int = 0, ascension: int = 0, floor: int = 0,
+               extra: list[tuple] | None = None) -> tuple[Obs, list[str]]:
     """把开局三件遗物编成一帧事件决策。返回观测和写进帧里的遗物键（RELIC.…）。
 
-    记录顺序：全局、角色、三个选项。选项的词表 ID 是涅奥选项文本，附加 ID 是遗物（训练代码 ancient_offer 靠附加 ID 认出是哪件）。
-    候选按输入顺序，动作类型为事件选项，对象 A 指向对应选项，对象 B 为空。特权特征全是 0。
-    血量、金币、初始牌组没有由调用方给出，这些位置保持 0，不替调用方编造。
+    记录顺序：全局、角色、extra（牌组、已有遗物）、三个选项。选项的词表 ID 是涅奥选项文本，附加 ID 是遗物
+    （训练代码 ancient_offer 靠附加 ID 认出是哪件）。候选按输入顺序，动作类型为事件选项。特权特征全是 0。
+    不传 extra、生命和金币时，这些位置保持 0，不替调用方编造。
     """
     character = normalize_character(character)
     if len(relics) != 3:
@@ -75,30 +77,48 @@ def neow_offer(character: str, relics: list[str], vocab: list[str]) -> tuple[Obs
     if char_id is None:
         raise ValueError(f"词表里没有角色 CHARACTER.{character}")
 
-    n = 5
+    body = list(extra or [])
+    n = 2 + len(body) + 3
     ti = np.zeros((n, TOK_INTS), np.int32)
     tf = np.zeros((n, TOK_FEATS), np.float32)
-    ti[0] = (int(TokenKind.GLOBAL), 0, int(Zone.NONE), -1, 0)
+    ti[0] = (int(TokenKind.GLOBAL), char_id if body or hp or gold else 0, int(Zone.NONE), -1, 0)
+    tf[0, 2] = ascension
+    tf[0, 3] = gold
+    tf[0, 4] = hp
+    tf[0, 5] = max_hp
+    tf[0, 12] = sum(1 for row in body if row[0] == int(TokenKind.CARD))
     ti[1] = (int(TokenKind.CREATURE), char_id, int(Zone.ALLY), -1, 0)
+    tf[1, 0] = hp
+    tf[1, 1] = max_hp
     tf[1, 3] = 1.0     # 活着
     tf[1, 5] = 1.0     # 是玩家
+    for i, (kind, vid, zone, owner, aux, feats) in enumerate(body):
+        ti[2 + i] = (kind, vid, zone, owner, aux)
+        for col, val in (feats or {}).items():
+            tf[2 + i, col] = val
+    opt_at = 2 + len(body)
     option_ids = []
     for k, (key, rid) in enumerate(zip(keys, relic_ids)):
         entry = key.removeprefix("RELIC.")
         opt = _id(vocab, NEOW_OPTION + entry)
         option_ids.append(0 if opt is None else opt)
-        ti[2 + k] = (int(TokenKind.OPTION), option_ids[-1], int(Zone.OFFER), -1, rid)
+        ti[opt_at + k] = (int(TokenKind.OPTION), option_ids[-1], int(Zone.OFFER), -1, rid)
 
     ci = np.zeros((3, CAND_INTS), np.int32)
     cf = np.zeros((3, CAND_FEATS), np.float32)
     for k in range(3):
-        ci[k] = (int(ActionKind.EVENT_OPTION), 2 + k, -1, 0, 0)
+        ci[k] = (int(ActionKind.EVENT_OPTION), opt_at + k, -1, 0, 0)
 
     header = np.zeros(HEADER_INTS, np.int32)
     header[0] = format_for(character)
     header[1] = int(DecisionKind.EVENT)
     header[2] = n
     header[3] = 3
+    header[7] = floor
+    header[8] = hp
+    header[9] = max_hp
+    header[10] = gold
+    header[26] = 1
     tp = np.zeros((n, TOK_PRIV), np.float32)
     obs = Obs(header, ti, tf, tp, ci, cf, labels=list(keys))
     return obs, keys
@@ -135,6 +155,7 @@ class FakePolicy:
     """
 
     name = "fake"
+    hand_local = True
 
     def forward_infer(self, batch: Batch):
         if batch.core_idx.shape[0] != 1:
@@ -174,12 +195,74 @@ def choose(obs: Obs, model, vocab: list[str], device: str = "cpu") -> Pick:
 
 
 def _forward(model, batch: Batch, device: str):
-    if isinstance(model, FakePolicy):
+    """假模型直接看 numpy 批次。真网络先 Batch.to(device)，再要对数几率和价值。"""
+    if getattr(model, "hand_local", False):
         return model.forward_infer(batch)
-    import torch
+    moved = batch.to(device)
+    try:
+        import torch
+    except ModuleNotFoundError:
+        logits, value = model.forward_infer(moved)
+        return np.asarray(logits, np.float32), np.asarray(value, np.float32)
     with torch.no_grad():
-        logits, value = model.forward_infer(batch.to(device))
+        logits, value = model.forward_infer(moved)
+    if isinstance(logits, np.ndarray):
+        return np.asarray(logits, np.float32), np.asarray(value, np.float32)
     return logits.detach().float().cpu().numpy(), value.detach().float().cpu().numpy()
+
+
+def pack_obs(character: str, decision: int, rows: list[tuple], cands: list[tuple], *,
+             hp: int = 0, max_hp: int = 0, gold: int = 0, act: int = 0, floor: int = 0,
+             in_combat: bool = False, can_draw: int = 1, hand_space: int = 0,
+             draw_nominal: int = 0, retain: int = 0, draw_fit: int = 0) -> Obs:
+    """把记录和候选收成一帧公开观测。特权特征全是 0。
+
+    rows 的每一项是 (类型, 词表 ID, 区域, 所属, 附加 ID, 特征字典)。
+    cands 的每一项是 (动作类型, 记录 A, 记录 B, 词表 ID, 特征字典, 标签)。
+    """
+    n, m = len(rows), len(cands)
+    ti = np.zeros((n, TOK_INTS), np.int32)
+    tf = np.zeros((n, TOK_FEATS), np.float32)
+    for i, (kind, vid, zone, owner, aux, feats) in enumerate(rows):
+        ti[i] = (kind, vid, zone, owner, aux)
+        for k, v in (feats or {}).items():
+            tf[i, k] = v
+    ci = np.zeros((max(m, 1), CAND_INTS), np.int32)
+    cf = np.zeros((max(m, 1), CAND_FEATS), np.float32)
+    labels = []
+    for i, (kind, a, b, vid, feats, label) in enumerate(cands):
+        ci[i] = (kind, a, b, vid, 0)
+        for k, v in (feats or {}).items():
+            cf[i, k] = v
+        labels.append(label)
+    if m == 0:
+        ci, cf = ci[:0], cf[:0]
+    header = np.zeros(HEADER_INTS, np.int32)
+    header[0] = format_for(normalize_character(character))
+    header[1] = int(decision)
+    header[2] = n
+    header[3] = m
+    header[6] = act
+    header[7] = floor
+    header[8] = hp
+    header[9] = max_hp
+    header[10] = gold
+    header[11] = 1 if in_combat else 0
+    header[26] = can_draw
+    header[27] = hand_space
+    header[31] = draw_nominal
+    header[32] = retain
+    header[33] = draw_fit
+    tp = np.zeros((n, TOK_PRIV), np.float32)
+    return Obs(header, ti, tf, tp, ci, cf, labels=labels)
+
+
+def load_weights(path: str | None, device: str = "cpu"):
+    """有路径就按 infer.load_net 载入，没有就返回 None（调用方改用假模型）。"""
+    if not path:
+        return None
+    from sts2rl.infer import load_net
+    return load_net(path, device)
 
 
 def self_check(vocab: list[str]) -> None:

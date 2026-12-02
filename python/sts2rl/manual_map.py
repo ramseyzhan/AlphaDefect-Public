@@ -6,10 +6,12 @@ sample_act1 画一张满足标准地图规则的图：7 列，起点在第 0 行
 剩下是普通战。七条路各走一列笔直上去，没有交叉。
 
 开局选路时人已经到过起点。候选是第 1 行的七个点。FakeMapPolicy 读帧里的列号，选最右边的一列。
-路线摘要和问号房的实际概率这次不填（都是 0）。
+每个候选的对象 B 是从这个点走到 Boss 的路线摘要，按边上的公开规则算，不读游戏。
+问号房的实际概率这次不填（是 0）。
 """
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 import numpy as np
@@ -19,7 +21,7 @@ from sts2env.protocol import (
     ActionKind, DecisionKind, Obs, TokenKind, Zone, format_for,
 )
 from sts2rl.features import Batch, Ragged, collate_ragged
-from sts2rl.manual import MODE_RUN, assert_public, normalize_character
+from sts2rl.manual import MODE_RUN, _forward, assert_public, normalize_character
 
 WIDTH = 7
 ACT1_ROOMS = 15
@@ -196,59 +198,197 @@ def _descendants(src: MapNode, by: dict[tuple[int, int], MapNode]) -> set[tuple[
     return seen
 
 
-def map_opening(character: str, nodes: list[MapNode], vocab: list[str]) -> Obs:
-    """站在起点、下一步是第 1 行时的选路帧。特权特征全 0，没有路线摘要。"""
+_ROUTE_KIND = {"Monster": 0, "Elite": 1, "Unknown": 2, "Shop": 3, "RestSite": 4}
+
+
+def _route_table(nodes: list[MapNode]) -> dict[tuple[int, int], dict]:
+    """从每个点（含）到 Boss（不含）的路线摘要。边上递推，不枚举每一条路。数字的含义同观测格式里的路线摘要。"""
+    by = {(n.row, n.col): n for n in nodes}
+    memo: dict[tuple[int, int], dict] = {}
+
+    def walk(n: MapNode) -> dict:
+        key = (n.row, n.col)
+        if key in memo:
+            return memo[key]
+        if n.kind == "Boss" or not n.children:
+            memo[key] = {
+                "paths": 1.0, "mn": [0] * 5, "mx": [0] * 5,
+                "rest": [0, -1, -1, -1], "covered": [0, 0], "allc": [0, 0],
+                "to_rest": -1, "to_shop": -1, "elites": 0, "fights": 0,
+            }
+            return memo[key]
+        kids = [walk(by[c]) for c in n.children]
+        mn, mx = [0] * 5, [0] * 5
+        paths = 0.0
+        tab = [-1, -1, -1, -1]
+        for i, c in enumerate(kids):
+            paths += c["paths"]
+            for k in range(5):
+                mn[k] = c["mn"][k] if i == 0 else min(mn[k], c["mn"][k])
+                mx[k] = c["mx"][k] if i == 0 else max(mx[k], c["mx"][k])
+            for e in range(4):
+                tab[e] = max(tab[e], c["rest"][e])
+        own = _ROUTE_KIND.get(n.kind, -1)
+        covered, allc = [0, 0], [0, 0]
+        for f in (0, 1):
+            fin = 1 if own == 4 else 0 if own == 1 else f
+            cov, alc = -1, -1
+            for c in kids:
+                cov = max(cov, c["covered"][fin])
+                alc = max(alc, c["allc"][fin])
+            elite = own == 1
+            covered[f] = cov + (1 if elite and f == 1 else 0)
+            allc[f] = -1 if (elite and f == 0) or alc < 0 else alc + (1 if elite else 0)
+        if own >= 0:
+            mn[own] += 1
+            mx[own] += 1
+
+        def nearest(field: str) -> int:
+            best = -1
+            for c in kids:
+                v = c[field]
+                if v >= 0 and (best < 0 or v < best):
+                    best = v
+            return -1 if best < 0 else best + 1
+
+        if own == 4:
+            to_rest, elites, fights = 1, 0, 0
+        else:
+            to_rest = nearest("to_rest")
+            elites = min(c["elites"] for c in kids) + (1 if own == 1 else 0)
+            fights = min(c["fights"] for c in kids) + (1 if own in (0, 1) else 0)
+        to_shop = 1 if own == 3 else nearest("to_shop")
+        rest = [-1, -1, -1, -1]
+        for e in range(4):
+            if tab[e] < 0:
+                continue
+            ne = min(e + 1, 3) if own == 1 else e
+            nr = tab[e] + (1 if own == 4 else 0)
+            rest[ne] = max(rest[ne], nr)
+        memo[key] = {
+            "paths": paths, "mn": mn, "mx": mx, "rest": rest, "covered": covered, "allc": allc,
+            "to_rest": to_rest, "to_shop": to_shop, "elites": elites, "fights": fights,
+        }
+        return memo[key]
+
+    for n in nodes:
+        walk(n)
+    return memo
+
+
+def _route_feats(info: dict, boss_row: int, row: int, fire: int) -> dict[int, float]:
+    fire = 1 if fire else 0
+    feats = {
+        0: boss_row - row,
+        1: math.log2(info["paths"] + 1),
+        7: info["mn"][0], 8: info["mn"][1], 9: info["mn"][4],
+        10: info["covered"][fire], 11: info["allc"][fire],
+        16: info["to_rest"], 17: info["to_shop"], 18: info["elites"], 19: info["fights"],
+    }
+    for k in range(5):
+        feats[2 + k] = info["mx"][k]
+    for e in range(4):
+        feats[12 + e] = info["rest"][e]
+    return feats
+
+
+def map_frame(character: str, nodes: list[MapNode], vocab: list[str], *,
+              here: tuple[int, int] = (0, 3), visited: set[tuple[int, int]] | None = None, fire: int = 0,
+              prefix: list[tuple] | None = None, hp: int = 0, max_hp: int = 0, gold: int = 0,
+              act: int = 0, floor: int = 0, ascension: int = 0, deck_count: int = 0,
+              potion_slots: int = 0) -> Obs:
+    """人站在 here 时的选路帧。prefix 是插在玩家和地图之间的记录（牌组、遗物、药水）。候选的对象 B 是路线摘要。"""
     character = normalize_character(character)
     char_id = vocab.index("CHARACTER." + character)
     by = {(n.row, n.col): n for n in nodes}
+    if here not in by:
+        raise ValueError(f"地图上没有 {here}")
     ordered = sorted(nodes, key=lambda n: (n.row, n.col))
     index = {(n.row, n.col): i for i, n in enumerate(ordered)}
-    start = by[(0, 3)]
-    travelable = sorted((by[c] for c in start.children), key=lambda n: (n.col, n.row))[:7]
+    stood = by[here]
+    travelable = sorted((by[c] for c in stood.children), key=lambda n: (n.col, n.row))[:7]
+    if not travelable:
+        raise ValueError(f"({stood.col},{stood.row}) 没有下一步")
     reach = [_descendants(t, by) for t in travelable]
     reachable = set().union(*reach) if reach else set()
+    been = set(visited or {(0, 3)})
+    routes = _route_table(nodes)
+    boss_row = next(n.row for n in nodes if n.kind == "Boss")
+    body = list(prefix or [])
 
-    n_tok = 2 + len(ordered)
+    n_tok = 2 + len(body) + len(ordered) + len(travelable)
     ti = np.zeros((n_tok, TOK_INTS), np.int32)
     tf = np.zeros((n_tok, TOK_FEATS), np.float32)
-    ti[0] = (int(TokenKind.GLOBAL), 0, int(Zone.NONE), -1, 0)
+    ti[0] = (int(TokenKind.GLOBAL), char_id, int(Zone.NONE), -1, 0)
+    tf[0, 0] = act
+    tf[0, 1] = floor
+    tf[0, 2] = ascension
+    tf[0, 3] = gold
+    tf[0, 4] = hp
+    tf[0, 5] = max_hp
+    tf[0, 11] = potion_slots
+    tf[0, 12] = deck_count
     ti[1] = (int(TokenKind.CREATURE), char_id, int(Zone.ALLY), -1, 0)
+    tf[1, 0] = hp
+    tf[1, 1] = max_hp
     tf[1, 3] = 1.0
     tf[1, 5] = 1.0
-    base = 2
+    for i, (kind, vid, zone, owner, aux, feats) in enumerate(body):
+        ti[2 + i] = (kind, vid, zone, owner, aux)
+        for k, v in (feats or {}).items():
+            tf[2 + i, k] = v
+    base = 2 + len(body)
     for n in ordered:
         i = base + index[(n.row, n.col)]
         ti[i] = (int(TokenKind.MAP_NODE), vocab.index("MAPNODE:" + n.kind), int(Zone.NONE), -1, 0)
         tf[i, 0] = n.row
         tf[i, 1] = n.col
-        tf[i, 2] = 1.0 if (n.row, n.col) == (0, 3) else 0.0
+        tf[i, 2] = 1.0 if (n.row, n.col) in been else 0.0
         tf[i, 3] = 1.0 if n in travelable else 0.0
-        tf[i, 4] = 1.0 if (n.row, n.col) == (0, 3) else 0.0
+        tf[i, 4] = 1.0 if (n.row, n.col) == here else 0.0
         tf[i, 5] = 1.0 if (n.row, n.col) in reachable else 0.0
         for k, (_r, col) in enumerate(sorted(n.children, key=lambda c: c[1])[:3]):
             tf[i, 6 + k] = col + 1
         for k, got in enumerate(reach):
             tf[i, 9 + k] = 1.0 if (n.row, n.col) in got else 0.0
+    route_at = base + len(ordered)
+    for k, n in enumerate(travelable):
+        i = route_at + k
+        ti[i] = (int(TokenKind.ROUTE_SUMMARY), vocab.index("MAPNODE:" + n.kind), int(Zone.NONE), -1, 0)
+        for col, val in _route_feats(routes[(n.row, n.col)], boss_row, n.row, fire).items():
+            tf[i, col] = val
 
     m = len(travelable)
     ci = np.zeros((m, CAND_INTS), np.int32)
     cf = np.zeros((m, CAND_FEATS), np.float32)
     for k, n in enumerate(travelable):
-        ci[k] = (int(ActionKind.MAP_MOVE), base + index[(n.row, n.col)], -1, 0, 0)
+        ci[k] = (int(ActionKind.MAP_MOVE), base + index[(n.row, n.col)], route_at + k, 0, 0)
     header = np.zeros(HEADER_INTS, np.int32)
     header[0] = format_for(character)
     header[1] = int(DecisionKind.MAP)
     header[2] = n_tok
     header[3] = m
+    header[6] = act
+    header[7] = floor
+    header[8] = hp
+    header[9] = max_hp
+    header[10] = gold
+    header[26] = 1
     tp = np.zeros((n_tok, TOK_PRIV), np.float32)
     labels = [f"({n.col},{n.row}) {n.kind}" for n in travelable]
     return Obs(header, ti, tf, tp, ci, cf, labels=labels)
+
+
+def map_opening(character: str, nodes: list[MapNode], vocab: list[str]) -> Obs:
+    """站在起点、下一步是第 1 行时的选路帧。特权特征全 0，带路线摘要。"""
+    return map_frame(character, nodes, vocab)
 
 
 class FakeMapPolicy:
     """没有权重。分数是候选所引用的地图节点在帧里的列号（组批之后的压缩值）。列号越大分越高。"""
 
     name = "fake-map"
+    hand_local = True
 
     def forward_infer(self, batch: Batch):
         if batch.core_idx.shape[0] != 1:
@@ -271,15 +411,15 @@ class MapPick:
     scores: list[float]
 
 
-def choose_map(obs: Obs, model, vocab: list[str]) -> MapPick:
-    """确认帧是公开的，在前往地图的候选里取分数最高的一个。"""
+def choose_map(obs: Obs, model, vocab: list[str], device: str = "cpu") -> MapPick:
+    """确认帧是公开的，在前往地图的候选里取分数最高的一个。真网络先把批次拷到 device。"""
     assert_public(obs)
     if obs.decision != DecisionKind.MAP:
         raise ValueError("这一帧不是选路")
     if obs.num_actions < 1:
         raise ValueError("选路帧没有候选")
     batch = collate_ragged(Ragged.from_obs([obs], np.array([MODE_RUN], np.int64)))
-    logits, _value = model.forward_infer(batch)
+    logits, _value = _forward(model, batch, device)
     n = obs.num_actions
     scores = [float(x) for x in np.asarray(logits[0, :n], np.float64)]
     index = int(np.argmax(scores))
@@ -304,6 +444,31 @@ def self_check(vocab: list[str]) -> None:
     start_rec = 2 + sorted(nodes, key=lambda n: (n.row, n.col)).index(start)
     if list(obs.tok_feats[start_rec, 6:9]) != [1.0, 2.0, 3.0]:
         raise AssertionError("起点只能把前三条边写进特征，应按列号写成 1、2、3")
+    route = int(obs.cand_ints[pick.index, 2])
+    if int(obs.tok_ints[route, 0]) != int(TokenKind.ROUTE_SUMMARY):
+        raise AssertionError("选路候选的对象 B 应是路线摘要")
+    if obs.tok_feats[route, 0] != BOSS_ROW - 1 or abs(float(obs.tok_feats[route, 1]) - 1.0) > 1e-6:
+        raise AssertionError("直路上的第 1 行到 Boss 应剩 15 行、只有 1 条路")
+
+    class _Net:
+        def forward_infer(self, batch):
+            if getattr(batch, "went", None) != "cpu":
+                raise AssertionError("真模型应先把批次拷到设备上")
+            return np.zeros((1, batch.width), np.float32), np.zeros(1, np.float32)
+
+    real_to = Batch.to
+
+    def _to(self, device):
+        self.went = device
+        return self
+
+    Batch.to = _to
+    try:
+        moved = choose_map(obs, _Net(), vocab, device="cpu")
+    finally:
+        Batch.to = real_to
+    if moved.index != 0:
+        raise AssertionError("分数全是 0 时不应选到最右列以外的特殊位置")
 
     blank = Obs(obs.header.copy(), obs.tok_ints.copy(), obs.tok_feats.copy(), obs.tok_priv.copy(),
                 obs.cand_ints.copy(), obs.cand_feats.copy(), labels=list(obs.labels))

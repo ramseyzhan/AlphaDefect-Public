@@ -22,7 +22,7 @@ from sts2env.protocol import (
     ActionKind, DecisionKind, Obs, TokenKind, Zone, format_for,
 )
 from sts2rl.features import Batch, Ragged, collate_ragged
-from sts2rl.manual import MODE_RUN, assert_public, normalize_character, relic_key
+from sts2rl.manual import MODE_RUN, _forward, assert_public, normalize_character, relic_key
 
 # 故障机器人初始四张牌。裸名字用这里的费用、目标和牌面数字；屏幕上的预览不同就在名字后面加 /d、/b。
 STARTERS = {
@@ -52,6 +52,8 @@ class Card:
     damage: int = 0
     block: int = 0
     hits: int = 1
+    damage_set: bool = False
+    block_set: bool = False
 
     def label(self, index: int | None = None) -> str:
         mark = f"#{index}" if index is not None else ""
@@ -98,6 +100,20 @@ class Intent:
 
 
 @dataclass
+class Orb:
+    name: str
+    passive: float
+    evoke: float
+
+
+@dataclass
+class Potion:
+    name: str
+    target: bool = False
+    block: int = 0
+
+
+@dataclass
 class Stack:
     name: str
     amount: int
@@ -135,10 +151,18 @@ class Combat:
     enemies: list[Enemy] = field(default_factory=list)
     powers: list[Stack] = field(default_factory=list)
     relics: list[str] = field(default_factory=list)
+    orbs: list[Orb] = field(default_factory=list)
+    potions: list[Potion] = field(default_factory=list)
     cards_played: int = 0
     energy_spent: int = 0
     act: int = 0
     floor: int = 1
+    gold: int = 0
+    ascension: int = 0
+    incoming: int | None = None
+    draw_next: int = 5
+    orb_slots: int = 0
+    potion_slots: int = 3
 
 
 @dataclass
@@ -147,6 +171,7 @@ class Cand:
     hand_index: int | None
     enemy_index: int | None
     label: str
+    potion_index: int | None = None
 
 
 @dataclass
@@ -235,8 +260,10 @@ def parse_card(spec: str, vocab: list[str]) -> Card:
             card.upgrade = int(tag[1:])
         elif tag.startswith("d") and tag[1:].isdigit():
             card.damage = int(tag[1:])
+            card.damage_set = True
         elif tag.startswith("b") and tag[1:].isdigit():
             card.block = int(tag[1:])
+            card.block_set = True
         elif tag.startswith("h") and tag[1:].isdigit():
             card.hits = int(tag[1:])
         else:
@@ -269,11 +296,14 @@ def build_obs(state: Combat, vocab: list[str]) -> tuple[Obs, list[Cand]]:
         rows.append(((kind, vid, zone, owner, aux), dict(feats or {})))
         return len(rows) - 1
 
+    loss = _end_loss(state)
     add(int(TokenKind.GLOBAL), char_id, int(Zone.NONE), -1, 0,
-        {0: state.act, 1: state.floor, 4: state.hp, 5: state.max_hp,
-         6: state.energy, 7: state.max_energy, 9: state.turn, 12: _deck_size(state), 13: 1})
+        {0: state.act, 1: state.floor, 2: state.ascension, 3: state.gold, 4: state.hp, 5: state.max_hp,
+         6: state.energy, 7: state.max_energy, 9: state.turn, 10: state.orb_slots, 11: state.potion_slots,
+         12: _deck_size(state), 13: 1})
     player = add(int(TokenKind.CREATURE), char_id, int(Zone.ALLY), -1, 0,
-                 {0: state.hp, 1: state.max_hp, 2: state.block, 3: 1, 4: 1, 5: 1})
+                 {0: state.hp, 1: state.max_hp, 2: state.block, 3: 1, 4: 1, 5: 1,
+                  16: _frost_block(state), 17: loss})
     for pw in state.powers:
         _emit_power(add, vocab, pw, player, Zone.ALLY)
     enemy_tok: list[int] = []
@@ -286,33 +316,53 @@ def build_obs(state: Combat, vocab: list[str]) -> tuple[Obs, list[Cand]]:
             _emit_power(add, vocab, pw, tok, Zone.ENEMY)
     add(int(TokenKind.COMBAT_STAT), 0, int(Zone.NONE), player, 0,
         {0: 0, 1: state.cards_played, 5: state.energy_spent})
-    for relic in state.relics:
-        add(int(TokenKind.RELIC), _lookup(vocab, relic_key(relic)), int(Zone.ALLY), -1, 0)
-
+    for i, orb in enumerate(state.orbs):
+        add(int(TokenKind.ORB), _lookup(vocab, "ORB." + orb.name), int(Zone.ALLY), player, 0,
+            {0: i, 1: orb.passive, 2: orb.evoke, 3: 1})
     hand_tok: list[int] = []
     for card in state.hand:
-        hand_tok.append(_emit_card(add, vocab, card, Zone.HAND, playable=_playable(card, state.energy)))
+        hand_tok.append(_emit_card(add, vocab, card, Zone.HAND, playable=_playable(card, state.energy), state=state))
     for card in sorted(state.draw, key=lambda c: (_lookup(vocab, "CARD." + c.name), c.upgrade)):
         _emit_card(add, vocab, card, Zone.DRAW, playable=False)
     for card in state.discard:
         _emit_card(add, vocab, card, Zone.DISCARD, playable=False)
     for card in state.exhaust:
         _emit_card(add, vocab, card, Zone.EXHAUST, playable=False)
+    for relic in state.relics:
+        add(int(TokenKind.RELIC), _lookup(vocab, relic_key(relic)), int(Zone.ALLY), -1, 0)
+    potion_tok: list[int] = []
+    for slot, pot in enumerate(state.potions):
+        potion_tok.append(add(int(TokenKind.POTION), _lookup(vocab, "POTION." + pot.name), int(Zone.ALLY), -1, 0,
+                              {0: slot, 1: 1}))
 
+    alive_n = sum(1 for e in state.enemies if e.alive)
+    end_feats = {10: loss, 11: state.hp - loss}
     cands: list[Cand] = [Cand("end", None, None, "结束回合")]
     ci_rows: list[tuple[int, int, int]] = [(int(ActionKind.END_TURN), -1, -1)]
-    cf_rows: list[dict[int, float]] = [{}]
+    cf_rows: list[dict[int, float]] = [end_feats]
     for hi, card in enumerate(state.hand):
         if not _playable(card, state.energy):
             continue
         targets = [i for i, e in enumerate(state.enemies) if e.alive] if card.target else [None]
         for ei in targets:
             label = f"打出 {card.label(hi)}"
+            foe = None if ei is None else state.enemies[ei]
             if ei is not None:
-                label += f" → {state.enemies[ei].name}"
+                label += f" → {foe.name}"
             cands.append(Cand("play", hi, ei, label))
             ci_rows.append((int(ActionKind.PLAY_CARD), hand_tok[hi], -1 if ei is None else enemy_tok[ei]))
-            cf_rows.append(_play_feats(card, None if ei is None else state.enemies[ei]))
+            cf_rows.append(_play_feats(card, foe, state, loss, alive_n))
+    for pi, pot in enumerate(state.potions):
+        targets = [i for i, e in enumerate(state.enemies) if e.alive] if pot.target else [None]
+        for ei in targets:
+            label = f"用 {pot.name}"
+            if ei is not None:
+                label += f" → {state.enemies[ei].name}"
+            cands.append(Cand("potion", None, ei, label, pi))
+            gained = pot.block
+            drop = max(0, loss - gained)
+            ci_rows.append((int(ActionKind.USE_POTION), potion_tok[pi], -1 if ei is None else enemy_tok[ei]))
+            cf_rows.append({8: gained, 10: drop, 11: state.hp - drop})
 
     n, m = len(rows), len(cands)
     ti = np.zeros((n, TOK_INTS), np.int32)
@@ -336,8 +386,14 @@ def build_obs(state: Combat, vocab: list[str]) -> tuple[Obs, list[Cand]]:
     header[7] = state.floor
     header[8] = state.hp
     header[9] = state.max_hp
+    header[10] = state.gold
     header[11] = 1
+    header[26] = 1
     header[27] = max(0, HAND_LIMIT - len(state.hand))
+    retained = sum(1 for c in state.hand if c.retain)
+    header[31] = state.draw_next
+    header[32] = retained
+    header[33] = min(state.draw_next, max(0, HAND_LIMIT - retained))
     tp = np.zeros((n, TOK_PRIV), np.float32)
     obs = Obs(header, ti, tf, tp, ci, cf, labels=[c.label for c in cands])
     return obs, cands
@@ -366,23 +422,66 @@ def _emit_power(add, vocab: list[str], pw: Stack, owner: int, zone: Zone) -> Non
         {0: pw.amount, 1: 1 if pw.debuff else 0, 2: pw.amount})
 
 
-def _emit_card(add, vocab: list[str], card: Card, zone: Zone, playable: bool) -> int:
+def _amount(powers: list[Stack], name: str) -> int:
+    return next((p.amount for p in powers if p.name == name), 0)
+
+
+def _scaled(base: float, state: Combat, enemy: Enemy | None, kind: str) -> float:
+    """没写 /d、/b 时，按力量、敏捷、虚弱、易伤、脆弱把牌面原值算成预览。格式 20 起截掉小数。"""
+    value = float(base)
+    if kind == "damage" and base > 0:
+        value += _amount(state.powers, "STRENGTH_POWER")
+        if _amount(state.powers, "WEAK_POWER"):
+            value *= 0.75
+        if enemy is not None and _amount(enemy.powers, "VULNERABLE_POWER"):
+            value *= 1.5
+    elif kind == "block" and base > 0:
+        value += _amount(state.powers, "DEXTERITY_POWER")
+        if _amount(state.powers, "FRAIL_POWER"):
+            value *= 0.75
+    if format_for(state.character) >= 20:
+        value = float(int(value))
+    return value
+
+
+def _frost_block(state: Combat) -> float:
+    return float(sum(o.passive for o in state.orbs if o.name == "FROST_ORB"))
+
+
+def _end_loss(state: Combat) -> float:
+    """现在结束回合会掉的血。set incoming 写的是屏幕上的最终数字；否则用意图总伤害减去格挡和冰霜。"""
+    if state.incoming is not None:
+        return float(max(0, state.incoming))
+    incoming = sum(e.intent.total for e in state.enemies if e.alive)
+    return float(max(0, incoming - state.block - _frost_block(state)))
+
+
+def _emit_card(add, vocab: list[str], card: Card, zone: Zone, playable: bool, state: Combat | None = None) -> int:
+    damage = card.damage if card.damage_set or state is None else _scaled(card.damage, state, None, "damage")
+    block = card.block if card.block_set or state is None else _scaled(card.block, state, None, "block")
     return add(
         int(TokenKind.CARD), _lookup(vocab, "CARD." + card.name), int(zone), -1, 0,
         {
             0: card.cost, 3: card.upgrade, 4: 1 if playable else 0,
             5: card.damage, 6: card.block,
             9: 1 if card.ethereal else 0, 10: 1 if card.retain else 0, 11: 1 if card.exhaust else 0,
-            16: card.damage, 17: card.block,
+            16: damage, 17: block,
         },
     )
 
 
-def _play_feats(card: Card, enemy: Enemy | None) -> dict[int, float]:
-    if enemy is None or card.damage <= 0:
-        return {}
-    total = card.damage * max(card.hits, 1)
-    return {4: card.damage, 5: card.hits, 6: total, 7: 1 if total >= enemy.hp + enemy.block else 0}
+def _play_feats(card: Card, enemy: Enemy | None, state: Combat, loss: float, alive_n: int) -> dict[int, float]:
+    block = card.block if card.block_set else _scaled(card.block, state, None, "block")
+    damage = card.damage if card.damage_set else _scaled(card.damage, state, enemy, "damage")
+    kills = False
+    feats: dict[int, float] = {}
+    if enemy is not None and damage > 0:
+        total = damage * max(card.hits, 1)
+        kills = total >= enemy.hp + enemy.block
+        feats.update({4: damage, 5: card.hits, 6: total, 7: 1 if kills else 0})
+    drop = 0.0 if kills and alive_n == 1 else max(0.0, loss - block)
+    feats.update({8: block, 10: drop, 11: state.hp - drop})
+    return feats
 
 
 class FakeCombatPolicy:
@@ -393,6 +492,7 @@ class FakeCombatPolicy:
     """
 
     name = "fake-combat"
+    hand_local = True
 
     def forward_infer(self, batch: Batch):
         if batch.core_idx.shape[0] != 1:
@@ -425,15 +525,6 @@ def choose_combat(obs: Obs, cands: list[Cand], model, vocab: list[str], device: 
                       [c.label for c in cands], scores)
 
 
-def _forward(model, batch: Batch, device: str):
-    if isinstance(model, FakeCombatPolicy):
-        return model.forward_infer(batch)
-    import torch
-    with torch.no_grad():
-        logits, value = model.forward_infer(batch.to(device))
-    return logits.detach().float().cpu().numpy(), value.detach().float().cpu().numpy()
-
-
 class CombatSession:
     """一场战斗的账面。ask 问模型，ok 只搬牌和能量，补丁只改调用方写进来的那几项。"""
 
@@ -448,6 +539,7 @@ class CombatSession:
         self.state = Combat(
             character=character, hp=hp, max_hp=hp if max_hp is None else max_hp,
             energy=energy, max_energy=energy if max_energy is None else max_energy,
+            orb_slots=3 if character == "DEFECT" else 0,
         )
         self._last = None
         return f"战斗开始：{character}  {self.state.hp}/{self.state.max_hp}  能量 {self.state.energy}/{self.state.max_energy}"
@@ -522,7 +614,7 @@ class CombatSession:
             taken.append(card.label(len(state.hand) - 1))
         return "进手：" + " ".join(taken) + "\n" + self.summary()
 
-    def ask(self, model=None) -> str:
+    def ask(self, model=None, device: str = "cpu") -> str:
         state = self._need()
         if not state.enemies:
             raise ValueError("还没有敌人")
@@ -533,11 +625,13 @@ class CombatSession:
             raise ValueError("敌人已经倒了，这场战斗没有下一步")
         model = FakeCombatPolicy() if model is None else model
         obs, cands = build_obs(state, self.vocab)
-        pick = choose_combat(obs, cands, model, self.vocab)
+        pick = choose_combat(obs, cands, model, self.vocab, device)
         self._last = pick
         lines = [self.summary()]
         if isinstance(model, FakeCombatPolicy):
             lines.append("模型：假模型（无权重）。分数来自帧里的牌编号，同一张牌打生命更低的目标。")
+        else:
+            lines.append("模型：权重")
         lines.append("候选：")
         for i, (label, score) in enumerate(zip(pick.options, pick.scores)):
             mark = "  ← 选择" if i == pick.index else ""
@@ -554,6 +648,11 @@ class CombatSession:
         self._last = None
         if pick.kind == "end":
             return self._end_turn()
+        if pick.kind == "potion":
+            if pick.potion_index is None or pick.potion_index >= len(state.potions):
+                raise ValueError("这瓶药水已经不在栏里")
+            pot = state.potions.pop(pick.potion_index)
+            return f"已用 {pot.name}。效果没有结算，血量、格挡和充能球请按屏幕补。\n" + self.summary()
         if pick.hand_index is None or pick.hand_index >= len(state.hand):
             raise ValueError("这一步要打的牌已经不在手里")
         card = state.hand.pop(pick.hand_index)
@@ -572,6 +671,12 @@ class CombatSession:
         ]
         if state.relics:
             lines.append("遗物  " + ", ".join(state.relics))
+        if state.orbs:
+            lines.append("充能球  " + " ".join(f"{o.name} 被动{o.passive:g} 激发{o.evoke:g}" for o in state.orbs))
+        if state.potions:
+            lines.append("药水  " + " ".join(p.name for p in state.potions))
+        if state.incoming is not None:
+            lines.append(f"结束回合掉血（手填）  {state.incoming}")
         for i, e in enumerate(state.enemies):
             powers = "" if not e.powers else "  能力 " + " ".join(f"{p.name}{p.amount}" for p in e.powers)
             lines.append(f"敌人 {i}  {e.name}  {e.hp}/{e.max_hp}  格挡 {e.block}  意图 {e.intent.text() if e.intent_set else '未填'}{powers}")
@@ -579,7 +684,7 @@ class CombatSession:
         lines.append(f"抽牌 {len(state.draw)}  弃牌 {len(state.discard)}  消耗 {len(state.exhaust)}")
         return "\n".join(lines)
 
-    def command(self, line: str, model=None) -> str:
+    def command(self, line: str, model=None, device: str = "cpu") -> str:
         parts = line.split()
         if not parts or parts[0].startswith("#"):
             return ""
@@ -598,6 +703,12 @@ class CombatSession:
             if len(args) != 2:
                 raise ValueError("用法：power 能力 层数")
             return self.set_power(args[0], int(args[1]))
+        if cmd == "orb":
+            return self._cmd_orb(args)
+        if cmd == "potion":
+            return self._cmd_potion(args)
+        if cmd == "open":
+            return self.open_hand(args)
         if cmd == "set":
             return self._cmd_set(args)
         if cmd == "drew":
@@ -605,7 +716,7 @@ class CombatSession:
                 raise ValueError("用法：drew 牌 牌 …")
             return self.drew(args)
         if cmd == "ask":
-            return self.ask(model)
+            return self.ask(model, device)
         if cmd == "ok":
             return self.accept()
         if cmd == "look":
@@ -660,7 +771,19 @@ class CombatSession:
                 return self.patch_enemy(index, intent=parse_intent(" ".join(args[3:])))
             if field_name == "power" and len(args) == 5:
                 return self.set_power(args[3], int(args[4]), enemy=index)
-        raise ValueError("用法：set hp 70、set block 5、set energy 2、set enemy 0 hp 36、set enemy 0 intent 攻击 7x2")
+        if args[0] == "incoming" and len(args) == 2:
+            state = self._need()
+            self._last = None
+            if args[1] == "auto":
+                state.incoming = None
+                return "结束回合掉血改回按意图减格挡和冰霜"
+            state.incoming = int(args[1])
+            return f"结束回合掉血记为 {state.incoming}（不再用意图重算）"
+        if args[0] == "draw" and len(args) == 2:
+            state = self._need()
+            state.draw_next = int(args[1])
+            return f"下回合抽牌张数记为 {state.draw_next}"
+        raise ValueError("用法：set hp 70、set block 5、set energy 2、set incoming 11、set enemy 0 hp 36、set enemy 0 intent 攻击 7x2")
 
     def _end_turn(self) -> str:
         state = self._need()
@@ -678,6 +801,7 @@ class CombatSession:
         state.turn += 1
         state.cards_played = 0
         state.energy_spent = 0
+        state.incoming = None
         for enemy in state.enemies:
             enemy.block = 0
             enemy.intent_set = False
@@ -687,6 +811,54 @@ class CombatSession:
         if self.state is None:
             raise ValueError("还没有 start")
         return self.state
+
+    def open_hand(self, specs: list[str]) -> str:
+        """开场手牌：从抽牌堆里按顺序拿走这些牌。抽牌堆里没有的不凭空生成。"""
+        state = self._need()
+        self._last = None
+        hand: list[Card] = []
+        for spec in specs:
+            want = parse_card(spec, self.vocab)
+            found = next((i for i, c in enumerate(state.draw) if c.name == want.name and c.upgrade == want.upgrade), None)
+            if found is None:
+                raise ValueError(f"抽牌堆里没有 {want.name}")
+            hand.append(state.draw.pop(found))
+        state.hand = hand
+        return "开场手牌：" + " ".join(c.label(i) for i, c in enumerate(hand)) + "\n" + self.summary()
+
+    def _cmd_orb(self, args: list[str]) -> str:
+        state = self._need()
+        self._last = None
+        if not args or args[0] == "clear":
+            state.orbs.clear()
+            return "充能球已清空"
+        if len(args) != 3:
+            raise ValueError("用法：orb 闪电 被动 激发，或 orb clear")
+        name = {"闪电": "LIGHTNING_ORB", "冰霜": "FROST_ORB", "黑暗": "DARK_ORB", "等离子": "PLASMA_ORB", "玻璃": "GLASS_ORB"}.get(args[0], args[0])
+        name = name.removeprefix("ORB.")
+        _lookup(self.vocab, "ORB." + name)
+        state.orbs.append(Orb(name, float(args[1]), float(args[2])))
+        return f"充能球 {len(state.orbs) - 1}  {name}  被动 {args[1]}  激发 {args[2]}"
+
+    def _cmd_potion(self, args: list[str]) -> str:
+        state = self._need()
+        self._last = None
+        if not args or args[0] == "clear":
+            state.potions.clear()
+            return "药水栏已清空"
+        name = args[0].removeprefix("POTION.")
+        target = False
+        block = 0
+        for tag in args[1:]:
+            if tag == "/t":
+                target = True
+            elif tag.startswith("/b") and tag[2:].isdigit():
+                block = int(tag[2:])
+            else:
+                raise ValueError("药水标记只有 /t 和 /b5")
+        _lookup(self.vocab, "POTION." + name)
+        state.potions.append(Potion(name, target, block))
+        return f"药水 {len(state.potions) - 1}  {name}" + ("  要目标" if target else "")
 
     def _enemy(self, index: int) -> Enemy:
         state = self._need()
@@ -700,16 +872,22 @@ HELP = """命令：
   enemy 名字 生命 [最大生命] 意图
   hand|draw|discard|exhaust 牌…          整叠换成这些牌；不写牌就是清空
   relic 遗物          power 能力 层数
+  orb 闪电 被动 激发    orb clear
+  potion 药水 [/t] [/b5]    potion clear
+  open 牌…            从抽牌堆拿走这些牌，作为开场手牌
   ask                 问模型这一下打什么
-  ok                  接受。只扣费用、搬牌，不改血量
+  ok                  接受。只扣费用、搬牌或拿走药水，不改血量
   set hp|block|energy 数值
+  set incoming 11     结束回合掉的血以这个数为准；set incoming auto 改回按意图算
+  set draw 5          下回合抽几张
   set enemy 序号 hp|block 数值
   set enemy 序号 intent 攻击 7x2
   set enemy 序号 power 能力 层数
   drew 牌…            这些牌进了手。抽牌堆里有就从那里拿走
   look
 牌可以写 打击、防御、电击、双重释放，或 STRIKE_DEFECT。标记：@费用 /t 要目标 /x 消耗 /e 虚无 /r 保留 /u1 /d6 /b5。
-意图：攻击 11、攻击 7x2、增益、减益、防御。"""
+没写 /d、/b 时，伤害和格挡按力量、敏捷、虚弱、易伤、脆弱从牌面原值算。写了就用你写的数。
+意图：攻击 11、攻击 7x2、增益、减益、防御。不写 incoming 时，结束回合掉血 = 意图总伤害 − 格挡 − 冰霜被动。"""
 
 
 def self_check(vocab: list[str]) -> None:
@@ -827,6 +1005,48 @@ def self_check(vocab: list[str]) -> None:
     ))
     if "打出 STRIKE_DEFECT#0" not in text or "34/42" not in text:
         raise AssertionError(f"命令脚本没有走通出牌和补血，得到：\n{text}")
+
+    shown = CombatSession(vocab)
+    shown.start("故障机器人", 75)
+    shown.add_enemy("NIBBIT", 42, None, parse_intent("攻击 11"))
+    shown.set_power("力量", 3)
+    shown.set_pile("hand", [parse_card("防御", vocab), parse_card("打击", vocab)])
+    obs, cands = build_obs(shown.state, vocab)
+    strike = next(i for i in range(obs.tok_ints.shape[0])
+                  if int(obs.tok_ints[i, 0]) == int(TokenKind.CARD) and vocab[int(obs.tok_ints[i, 1])].endswith("STRIKE_DEFECT"))
+    if obs.tok_feats[strike, 5] != 6 or obs.tok_feats[strike, 16] != 9:
+        raise AssertionError("力量 3 时打击的牌面仍是 6，预览应是 9")
+    play = next(k for k, c in enumerate(cands) if c.kind == "play" and c.hand_index == 1)
+    if obs.cand_feats[play, 4] != 9 or obs.cand_feats[0, 10] != 11:
+        raise AssertionError("候选上的伤害预览和结束回合掉血应分别是 9 和 11")
+    defend = next(k for k, c in enumerate(cands) if c.kind == "play" and c.hand_index == 0)
+    if obs.cand_feats[defend, 8] != 5 or obs.cand_feats[defend, 10] != 6:
+        raise AssertionError("防御应记 5 点格挡，结束回合掉血减到 6")
+    shown.set_pile("hand", [parse_card("打击/d6", vocab)])
+    pinned, _ = build_obs(shown.state, vocab)
+    pinned_strike = next(i for i in range(pinned.tok_ints.shape[0])
+                         if int(pinned.tok_ints[i, 0]) == int(TokenKind.CARD))
+    if pinned.tok_feats[pinned_strike, 16] != 6:
+        raise AssertionError("写了 /d 的伤害应保持手填的数，不再加力量")
+    shown.command("orb 闪电 3 8")
+    shown.command("potion BLOCK_POTION /b12")
+    shown.command("set incoming 4")
+    rich, rich_cands = build_obs(shown.state, vocab)
+    if not any(int(rich.tok_ints[i, 0]) == int(TokenKind.ORB) for i in range(rich.tok_ints.shape[0])):
+        raise AssertionError("充能球应写进帧")
+    if not any(c.kind == "potion" for c in rich_cands):
+        raise AssertionError("药水应成为一个候选")
+    me = next(i for i in range(rich.tok_ints.shape[0])
+              if int(rich.tok_ints[i, 0]) == int(TokenKind.CREATURE) and int(rich.tok_ints[i, 2]) == int(Zone.ALLY))
+    if rich.tok_feats[me, 17] != 4:
+        raise AssertionError("set incoming 之后，结束回合掉血应改成手填的数")
+    opened = CombatSession(vocab)
+    opened.start("故障机器人", 75)
+    opened.add_enemy("NIBBIT", 10, None, parse_intent("攻击 1"))
+    opened.set_pile("draw", [parse_card("打击", vocab), parse_card("防御", vocab)])
+    opened.open_hand(["防御"])
+    if [c.name for c in opened.state.hand] != ["DEFEND_DEFECT"] or [c.name for c in opened.state.draw] != ["STRIKE_DEFECT"]:
+        raise AssertionError("open 应从抽牌堆拿走开场手牌")
 
 
 def _ask(session: CombatSession) -> CombatPick:
