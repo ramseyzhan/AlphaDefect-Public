@@ -31,4 +31,10 @@ These are the project's original records, copied unchanged except for redacted m
 | `观测审计/` | Audit of observation coverage (10-29) | [docs/14](../docs/14_research_reports_and_literature.md) |
 | `README_原版.md` | The working repository's original README (build and run commands) | [docs/17](../docs/17_code_map.md) |
 
+Working notes written in this public repository, after the snapshot above:
+
+| File | What it is |
+|---|---|
+| `手填对局.md` | Hand-fed public-only decisions for a NoSL check. One decision per frame, no game process. Entry: `python3 tools/manual_run.py`. |
+
 Omitted on purpose: the bilingual briefing pack for presenting the project, all livestream documents (live bridge, stream layout and daemon, SL mode, YouTube research, worked SL lines, the earlier live search plan) except, on branch `game-v0.113.0`, `直播树搜索.md`, a document about the owner's network and proxy setup, the data-evacuation tooling and notes for the owner's cloud storage, a dashboard password file, and the working repository's agent-instruction file (its useful rules are summarized in [docs/16](../docs/16_how_the_project_was_run.md)).
