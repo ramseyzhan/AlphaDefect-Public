@@ -1,0 +1,474 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>手填对局</title>
+<style>
+  :root {
+    --ink: #241c14;
+    --muted: #6d6256;
+    --paper: #f7f1e6;
+    --paper-2: #efe4d2;
+    --line: #ddcfb8;
+    --stamp: #8d3428;
+    --moss: #2c5b4e;
+    --amber: #8a5712;
+    --amber-bg: #f3e2c4;
+    --bad: #8d3428;
+    --bad-bg: #f6e4dc;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    color: var(--ink);
+    background: #e6dccb;
+    font-family: "Iowan Old Style", Palatino, "Palatino Linotype", "Songti SC", "Noto Serif CJK SC", "Source Han Serif SC", serif;
+    line-height: 1.45;
+  }
+  header, .toolbar, main { width: min(1120px, calc(100% - 32px)); margin: 0 auto; }
+  header {
+    display: flex;
+    justify-content: space-between;
+    gap: 24px;
+    align-items: end;
+    padding: 28px 0 12px;
+  }
+  .eyebrow { margin: 0; letter-spacing: 0.14em; text-transform: uppercase; font-size: 12px; color: var(--muted); font-family: "IBM Plex Sans", "Noto Sans CJK SC", "Source Han Sans SC", sans-serif; }
+  h1 { margin: 4px 0; font-size: 40px; font-weight: 600; letter-spacing: -0.03em; }
+  .lead { margin: 0; max-width: 46rem; color: var(--muted); }
+  .stamp {
+    flex: none;
+    border: 2px solid var(--stamp);
+    color: var(--stamp);
+    padding: 8px 12px;
+    font-weight: 700;
+    letter-spacing: 0.2em;
+    transform: rotate(-6deg);
+  }
+  .toolbar, button, .file, input, .chips button {
+    font-family: "IBM Plex Sans", "Noto Sans CJK SC", "Source Han Sans SC", "Noto Sans SC", sans-serif;
+  }
+  .toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px 12px;
+    align-items: center;
+    padding: 10px 0 16px;
+    color: var(--muted);
+    font-size: 14px;
+  }
+  .badge { background: var(--ink); color: var(--paper); padding: 3px 8px; border-radius: 999px; }
+  #place { color: var(--ink); }
+  #file { font-variant-numeric: tabular-nums; }
+  button, .file {
+    background: var(--paper);
+    color: var(--ink);
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    padding: 6px 12px;
+    cursor: pointer;
+  }
+  button:hover, .file:hover { border-color: var(--ink); }
+  button:disabled { opacity: 0.45; cursor: default; }
+  button.ready { background: var(--amber-bg); border-color: var(--amber); color: var(--amber); }
+  main { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(320px, 0.85fr); gap: 16px; padding-bottom: 40px; }
+  section { background: var(--paper); border: 1px solid var(--line); border-radius: 16px; padding: 16px; }
+  h2 { margin: 18px 0 8px; font-size: 15px; letter-spacing: 0.04em; }
+  .phase { font-size: 28px; margin: 0; }
+  .stats { display: flex; flex-wrap: wrap; gap: 8px; margin: 10px 0; }
+  .stat { background: var(--paper-2); border-radius: 10px; padding: 8px 10px; min-width: 92px; }
+  .stat b { display: block; font-size: 18px; font-variant-numeric: tabular-nums; }
+  .stat span { color: var(--muted); font-size: 12px; font-family: "IBM Plex Sans", "Noto Sans CJK SC", sans-serif; }
+  .bar { height: 8px; background: var(--paper-2); border-radius: 99px; overflow: hidden; margin-top: 6px; }
+  .bar i { display: block; height: 100%; background: var(--moss); }
+  .pills { display: flex; flex-wrap: wrap; gap: 6px; }
+  .pill { background: var(--paper-2); border-radius: 999px; padding: 4px 8px; font-size: 14px; }
+  .map { display: grid; gap: 4px; }
+  .map-row { display: grid; grid-template-columns: 28px repeat(7, 28px); gap: 4px; align-items: center; }
+  .map-row em { font-style: normal; color: var(--muted); font-size: 11px; text-align: right; font-family: "IBM Plex Sans", sans-serif; }
+  .cell {
+    width: 28px; height: 28px; border-radius: 7px; display: grid; place-items: center;
+    background: transparent; color: transparent; font-size: 13px; font-weight: 700;
+    font-family: "IBM Plex Sans", sans-serif;
+  }
+  .cell.on { background: var(--paper-2); color: var(--ink); }
+  .cell.visited { outline: 1px solid var(--line); }
+  .cell.here { background: var(--ink); color: var(--paper); }
+  .enemy, .cardline { display: flex; justify-content: space-between; gap: 8px; padding: 8px 0; border-top: 1px solid var(--line); }
+  .sub { color: var(--muted); font-size: 13px; }
+  #history { max-height: 220px; overflow: auto; display: grid; gap: 4px; }
+  .step, .step b, .step small { font-family: "IBM Plex Sans", "Noto Sans CJK SC", sans-serif; }
+  .step {
+    text-align: left; border-radius: 10px; padding: 6px 8px; background: transparent; width: 100%;
+  }
+  .step.current { background: var(--amber-bg); }
+  .step b { display: block; font-weight: 600; }
+  .step small { color: var(--muted); }
+  #last {
+    white-space: pre-wrap; background: #fbf7f0; border-radius: 12px; padding: 12px; min-height: 96px;
+    font-family: "IBM Plex Mono", "Source Code Pro", ui-monospace, monospace; font-size: 13px;
+  }
+  #last.stale { background: var(--amber-bg); }
+  #error { color: var(--bad); background: var(--bad-bg); border-radius: 10px; padding: 8px 10px; }
+  form { display: flex; gap: 8px; margin-top: 10px; }
+  input[type="text"], input[type="number"] {
+    flex: 1; border: 1px solid var(--line); background: #fffdf8; border-radius: 10px; padding: 10px 12px;
+    font: 15px/1.3 "IBM Plex Mono", ui-monospace, monospace; color: var(--ink);
+  }
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+  .start-grid { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  details { margin-top: 12px; }
+  summary { cursor: pointer; color: var(--muted); }
+  .help { white-space: pre-wrap; font-family: "IBM Plex Mono", ui-monospace, monospace; font-size: 12px; color: var(--muted); }
+  .hidden { display: none; }
+  @media (max-width: 860px) {
+    main { grid-template-columns: 1fr; }
+    h1 { font-size: 32px; }
+    header { flex-direction: column; align-items: start; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <p class="eyebrow">NoSL · 一次一帧</p>
+    <h1>手填对局</h1>
+    <p class="lead">模型只看当前这一帧，算完就丢。断点记下你填过的公开局面。服务还开着时，刷新页面，这一次的建议还在。服务重新打开后，从停下的账面接着填，建议要再问一次。</p>
+  </div>
+  <div class="stamp">无状态</div>
+</header>
+<div class="toolbar">
+  <span class="badge" id="model">…</span>
+  <span id="place"></span>
+  <span id="file"></span>
+  <button type="button" id="export">下载断点</button>
+  <label class="file">打开断点<input id="import" type="file" accept=".json,.jsonl,application/json" hidden></label>
+  <button type="button" id="fresh">新开一局</button>
+</div>
+<main>
+  <section id="board"></section>
+  <section>
+    <h2>断点</h2>
+    <div id="ahead" class="sub"></div>
+    <div id="history"></div>
+    <h2>这一步</h2>
+    <div id="error" class="hidden"></div>
+    <pre id="last"></pre>
+    <form id="cmd">
+      <input id="line" type="text" autocomplete="off" spellcheck="false" placeholder="命令，例如 neow LEAFY_POULTICE NEOWS_BONES POMANDER" aria-label="命令">
+      <button type="submit">送出</button>
+    </form>
+    <div class="chips">
+      <button type="button" data-cmd="ask">问一步</button>
+      <button type="button" data-cmd="ok" id="ok">接受</button>
+      <button type="button" data-cmd="look">看局面</button>
+    </div>
+    <details>
+      <summary>命令</summary>
+      <pre class="help" id="help"></pre>
+    </details>
+  </section>
+</main>
+<script>
+const board = document.querySelector("#board");
+const historyEl = document.querySelector("#history");
+const lastEl = document.querySelector("#last");
+const errorEl = document.querySelector("#error");
+const lineEl = document.querySelector("#line");
+let session = null;
+let busy = false;
+
+function el(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text != null) node.textContent = text;
+  return node;
+}
+
+function showError(text) {
+  errorEl.textContent = text || "";
+  errorEl.classList.toggle("hidden", !text);
+}
+
+async function api(url, options) {
+  const res = await fetch(url, options);
+  const data = await res.json();
+  if (!res.ok || data.ok === false && data.view == null && data.error) throw new Error(data.error || "请求失败");
+  return data;
+}
+
+async function refresh() {
+  session = await api("/api/session");
+  render();
+}
+
+function render() {
+  const view = session.view;
+  document.querySelector("#model").textContent = session.model + " · " + session.device;
+  const current = session.history.find((item) => item.current);
+  document.querySelector("#place").textContent = current ? "第 " + current.seq + " 步 · " + current.place : "还没有断点";
+  document.querySelector("#file").textContent = session.checkpoint;
+  document.querySelector("#file").title = session.checkpoint;
+  document.querySelector("#ok").disabled = !session.pending;
+  document.querySelector("#ok").classList.toggle("ready", session.pending);
+  const later = session.history.some((item) => item.seq > session.tip);
+  const ahead = document.querySelector("#ahead");
+  if (later) ahead.textContent = "现在停在较早的一步。下一条命令会把后面的记录归档。";
+  else if (session.archived) ahead.textContent = "后面的记录已归档：" + session.archived;
+  else ahead.textContent = "";
+  renderBoard(view);
+  renderHistory();
+  renderLast(current);
+  if (!document.querySelector("#help").textContent) {
+    document.querySelector("#help").textContent = session.help + "\n\n战斗里还可以：\n" + session.combat_help;
+  }
+}
+
+function renderBoard(view) {
+  board.replaceChildren();
+  if (!view.started) {
+    const title = el("h2", "phase", "从角色开始，或打开一份断点");
+    board.append(title, el("p", "sub", "开局之后，生命、金币、牌组、遗物和这张地图会写进断点。模型要等你问的时候才看这一帧。"));
+    const row = el("div", "start-grid");
+    const names = ["故障机器人", "静默猎手", "铁甲战士", "亡灵契约师", "储君", "愚者"];
+    const picked = el("span", "sub", "故障机器人");
+    const asc = document.createElement("input");
+    asc.type = "number";
+    asc.value = "10";
+    asc.min = "0";
+    asc.setAttribute("aria-label", "进阶");
+    names.forEach((name) => {
+      const button = el("button", name === picked.textContent ? "ready" : "", name);
+      button.type = "button";
+      button.addEventListener("click", () => {
+        picked.textContent = name;
+        row.querySelectorAll("button").forEach((other) => other.classList.toggle("ready", other === button || other === go));
+      });
+      row.append(button);
+    });
+    const go = el("button", "ready", "开局");
+    go.type = "button";
+    go.addEventListener("click", () => send("start " + picked.textContent + " " + (asc.value || "10")));
+    row.append(picked, asc, go);
+    board.append(row);
+    return;
+  }
+  const player = view.player;
+  board.append(el("p", "phase", view.phase_label));
+  const stats = el("div", "stats");
+  const hp = view.combat ? view.combat.hp : player.hp;
+  const maxHp = view.combat ? view.combat.max_hp : player.max_hp;
+  stats.append(stat((hp + "/" + maxHp), view.combat ? "战斗生命" : "生命", hp / Math.max(maxHp, 1)));
+  stats.append(stat(String(player.gold), "金币"));
+  stats.append(stat(String(player.ascension), "进阶"));
+  stats.append(stat("第 " + player.act + " 幕", "层 " + player.floor));
+  if (view.combat) stats.append(stat(view.combat.energy + "/" + view.combat.max_energy, "能量 · 第 " + view.combat.turn + " 回合"));
+  board.append(stats);
+  board.append(labeled("遗物", player.relics));
+  board.append(labeled("药水", player.potions));
+  if (view.map) board.append(renderMap(view.map));
+  if (view.combat) board.append(renderCombat(view.combat));
+  board.append(renderOffers(view.offers));
+  board.append(el("h2", "", "牌组 " + player.deck_count));
+  const deck = el("div", "pills");
+  player.deck.forEach((card) => {
+    const mark = card.upgrade ? "+" + card.upgrade : "";
+    deck.append(el("span", "pill", card.name + mark + " ×" + card.count));
+  });
+  board.append(deck);
+}
+
+function stat(value, label, ratio) {
+  const node = el("div", "stat");
+  node.append(el("b", "", value), el("span", "", label));
+  if (ratio != null) {
+    const bar = el("div", "bar");
+    const fill = document.createElement("i");
+    fill.style.width = Math.max(0, Math.min(1, ratio)) * 100 + "%";
+    bar.append(fill);
+    node.append(bar);
+  }
+  return node;
+}
+
+function labeled(title, items) {
+  const wrap = el("div");
+  wrap.append(el("h2", "", title));
+  const row = el("div", "pills");
+  (items.length ? items : ["（无）"]).forEach((item) => row.append(el("span", "pill", item)));
+  wrap.append(row);
+  return wrap;
+}
+
+function renderMap(map) {
+  const wrap = el("div");
+  wrap.append(el("h2", "", "地图"));
+  wrap.append(el("p", "sub", "深色是现在站的格子，浅框是走过的。问号在模型看来仍是问号；用 room 说明它实际是什么，格子本身不变。"));
+  const grid = el("div", "map");
+  map.rows.forEach((row) => {
+    const line = el("div", "map-row");
+    line.append(el("em", "", String(row.row)));
+    row.cells.forEach((cell) => {
+      const node = el("div", "cell");
+      if (cell) {
+        node.classList.add("on");
+        if (cell.visited) node.classList.add("visited");
+        if (cell.here) node.classList.add("here");
+        node.textContent = cell.glyph;
+        node.title = cell.kind;
+      }
+      line.append(node);
+    });
+    grid.append(line);
+  });
+  wrap.append(grid);
+  return wrap;
+}
+
+function renderCombat(combat) {
+  const wrap = el("div");
+  wrap.append(el("h2", "", "战斗"));
+  if (combat.block || combat.powers.length || combat.orbs.length || combat.incoming != null) {
+    const bits = [];
+    if (combat.block) bits.push("格挡 " + combat.block);
+    if (combat.powers.length) bits.push(combat.powers.join(" "));
+    if (combat.orbs.length) bits.push(combat.orbs.join("  "));
+    if (combat.incoming != null) bits.push("结束回合掉血 " + combat.incoming);
+    wrap.append(el("p", "sub", bits.join(" · ")));
+  }
+  combat.enemies.forEach((enemy, index) => {
+    const row = el("div", "enemy");
+    row.append(el("div", "", "敌人 " + index + "  " + enemy.name), el("div", "", enemy.hp + "/" + enemy.max_hp + "  格挡 " + enemy.block + "  " + enemy.intent));
+    wrap.append(row);
+  });
+  wrap.append(el("h2", "", "手牌"));
+  if (!combat.hand.length) wrap.append(el("p", "sub", "（空）"));
+  combat.hand.forEach((card) => wrap.append(el("div", "cardline", card)));
+  wrap.append(el("p", "sub", "抽牌 " + combat.draw + "  弃牌 " + combat.discard + "  消耗 " + combat.exhaust));
+  return wrap;
+}
+
+function renderOffers(offers) {
+  const lines = [];
+  if (offers.neow.length) lines.push("涅奥  " + offers.neow.join("  "));
+  if (offers.goods.length) lines.push("货架  " + offers.goods.join("  "));
+  if (offers.chest.length) lines.push("宝箱  " + offers.chest.join("  "));
+  if (offers.events.length) lines.push("事件  " + offers.events.join("  "));
+  if (offers.loot_gold || offers.loot_potion || offers.loot_relic || offers.loot_cards.length) {
+    lines.push("奖励  金币 " + offers.loot_gold + "  " + [offers.loot_potion, offers.loot_relic].filter(Boolean).join(" ") + "  " + offers.loot_cards.join(" "));
+  }
+  if (offers.heal) lines.push("休息回血  " + offers.heal);
+  if (offers.chosen) lines.push("选中  " + offers.chosen);
+  if (offers.last_event) lines.push("上次事件  " + offers.last_event);
+  const wrap = el("div");
+  wrap.append(el("h2", "", "屏幕上还没选完的"));
+  if (!lines.length) wrap.append(el("p", "sub", "这一步没有待填的货架或奖励。"));
+  lines.forEach((line) => wrap.append(el("p", "", line)));
+  return wrap;
+}
+
+function renderHistory() {
+  historyEl.replaceChildren();
+  if (!session.history.length) {
+    historyEl.append(el("p", "sub", "还没有写过命令。"));
+    return;
+  }
+  session.history.forEach((item) => {
+    const button = el("button", "step" + (item.current ? " current" : ""));
+    button.type = "button";
+    button.append(el("b", "", item.place), el("small", "", item.seq + "  " + item.command));
+    button.addEventListener("click", () => jump(item.seq));
+    historyEl.append(button);
+  });
+  const currentStep = historyEl.querySelector(".current");
+  if (currentStep) currentStep.scrollIntoView({ block: "nearest" });
+}
+
+function renderLast(current) {
+  const reply = current && current.reply ? current.reply : "还没有模型的回答。问一步之后，分数出现在这里，不写进断点。";
+  lastEl.textContent = reply;
+  const stale = current && current.command.split(" ")[0] === "ask" && !session.pending;
+  lastEl.classList.toggle("stale", stale);
+  if (stale) lastEl.textContent = "这次建议没有留在断点里。要接受，先再问一次。\n\n" + reply;
+}
+
+async function send(command) {
+  if (busy) return;
+  busy = true;
+  showError("");
+  try {
+    const data = await api("/api/command", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ line: command }),
+    });
+    session = data;
+    if (!data.ok) showError(data.error);
+    render();
+    if (data.ok) lineEl.value = "";
+  } catch (err) {
+    showError(err.message);
+  } finally {
+    busy = false;
+    lineEl.focus();
+  }
+}
+
+async function jump(seq) {
+  showError("");
+  try {
+    session = await api("/api/resume", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ seq: seq }),
+    });
+    render();
+  } catch (err) {
+    showError(err.message);
+  }
+}
+
+document.querySelector("#cmd").addEventListener("submit", (event) => {
+  event.preventDefault();
+  send(lineEl.value);
+});
+document.querySelectorAll("[data-cmd]").forEach((button) => {
+  button.addEventListener("click", () => send(button.dataset.cmd));
+});
+document.querySelector("#export").addEventListener("click", async () => {
+  const res = await fetch("/api/export");
+  const blob = await res.blob();
+  const link = document.createElement("a");
+  link.href = URL.createObjectURL(blob);
+  link.download = "hand-run.json";
+  link.click();
+  URL.revokeObjectURL(link.href);
+});
+document.querySelector("#import").addEventListener("change", async (event) => {
+  const file = event.target.files && event.target.files[0];
+  event.target.value = "";
+  if (!file) return;
+  if (!confirm("打开这份断点会把当前日志归档，并从文件里的局面继续。")) return;
+  showError("");
+  try {
+    session = await api("/api/import", { method: "POST", headers: { "Content-Type": "application/json" }, body: await file.text() });
+    render();
+  } catch (err) {
+    showError(err.message);
+  }
+});
+document.querySelector("#fresh").addEventListener("click", async () => {
+  if (!confirm("新开一局会把当前日志归档。")) return;
+  showError("");
+  try {
+    session = await api("/api/new", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+    render();
+  } catch (err) {
+    showError(err.message);
+  }
+});
+refresh().catch((err) => showError(err.message));
+</script>
+</body>
+</html>

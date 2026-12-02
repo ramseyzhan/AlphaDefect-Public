@@ -17,6 +17,23 @@ from sts2rl.manual_rooms import (
     select_obs, shop_obs, treasure_obs, carried_rows,
 )
 
+PHASE_LABEL = {
+    "": "未开局",
+    "neow": "涅奥",
+    "map": "选路",
+    "combat": "战斗",
+    "rewards": "奖励",
+    "cards": "选牌奖励",
+    "rest": "休息处",
+    "shop": "商店",
+    "treasure": "宝箱",
+    "event": "事件",
+    "select": "选牌",
+    "unknown": "问号房",
+    "over": "本幕结束",
+}
+
+
 # 生命、金币、起始遗物、充能球位数。生命与遗物对照角色调研和 sts2-core 的 character_starter；愚者的 77 来自 Fool.cs。
 _START = {
     "DEFECT": (75, "CRACKED_CORE", 3),
@@ -636,6 +653,8 @@ HELP = """命令：
   loot gold 20               战后奖励。还有 loot potion、loot relic、loot cards 牌…
   set hp|gold|max 数值       relic 遗物    card 牌    act 幕
 牌面效果不结算。事件选完之后，后果用 set、relic、card 按屏幕写。
+断点只保存公开局面，不保存模型分数。界面：python3 tools/manual_ui.py
+命令行：python3 tools/manual_run.py --resume 断点.json --save 断点.json
 """
 
 
@@ -747,3 +766,5 @@ def self_check(vocab: list[str]) -> None:
     run.ok()
     if run.phase != "shop" or run.run.gold != held:
         raise AssertionError("取消删牌应把钱退回商店")
+    from sts2rl.manual_checkpoint import check_resume
+    check_resume(vocab)
